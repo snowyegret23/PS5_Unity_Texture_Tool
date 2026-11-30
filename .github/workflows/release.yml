@@ -52,6 +52,7 @@ jobs:
           mkdir release
           copy dist\ps5_unity_texture_tool.exe release\
           copy README.md release\
+          copy README_ko.md release\
           copy LICENSE release\
 
       - name: Create ZIP archive
