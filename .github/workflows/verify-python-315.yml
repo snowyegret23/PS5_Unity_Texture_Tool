@@ -1,0 +1,64 @@
+name: Verify Windows package on Python 3.15
+on:
+  pull_request:
+    paths:
+      - '**.py'
+      - requirements.txt
+      - .github/workflows/release.yml
+      - .github/workflows/verify-python-315.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller flet-cli==0.81.0 Pillow TypeTreeGeneratorAPI fmod_toolkit archspec
+          python -m pip install --upgrade UnityPy flet-desktop==0.81.0
+          python -m pip check
+      - name: Construct the main Flet view
+        shell: pwsh
+        run: |
+          @'
+          import tempfile
+          from pathlib import Path
+          from types import SimpleNamespace
+          import app
+          with tempfile.TemporaryDirectory() as folder:
+              app._runtime_root = lambda: Path(folder)
+              layout = []
+              page = SimpleNamespace(window=SimpleNamespace(), add=lambda *items: layout.extend(items), update=lambda: None)
+              app.main(page)
+              assert len(layout) == 2, layout
+          '@ | python -
+      - name: Build executable without tagging or publishing
+        run: |
+          python -m flet_cli.cli pack app.py `
+            --yes `
+            --name ps5_unity_texture_tool `
+            --distpath dist `
+            --hidden-import UnityPy `
+            --hidden-import UnityPy.export `
+            --hidden-import UnityPy.helpers `
+            --hidden-import UnityPy.enums `
+            --hidden-import UnityPy.resources `
+            --hidden-import texture2ddecoder `
+            --pyinstaller-build-args=--collect-data=UnityPy `
+            --pyinstaller-build-args=--collect-data=fmod_toolkit `
+            --pyinstaller-build-args=--collect-data=archspec
+      - name: Check build outputs
+        shell: pwsh
+        run: |
+          if (!(Test-Path dist/ps5_unity_texture_tool.exe)) { throw 'Executable not built' }

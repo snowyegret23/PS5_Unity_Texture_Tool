@@ -72,6 +72,7 @@ copy /y dist\ps5_unity_texture_tool.exe release\ >nul
 if errorlevel 1 goto :error
 
 copy /y README.md release\ >nul
+copy /y README_ko.md release\ >nul
 if errorlevel 1 goto :error
 
 copy /y LICENSE release\ >nul
