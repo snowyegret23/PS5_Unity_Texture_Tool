@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from collections import Counter, defaultdict
 import re
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,7 @@ from UnityPy.export import Texture2DConverter
 
 from . import ps5_core as core
 from .constants import DEFAULT_BC_SWIZZLE_MODES, TEXTURE_FORMAT_CATALOG
-from .models import OperationResult, TexturePreviewSettings, TextureRecord
+from .models import OperationResult, TextureKey, TexturePreviewSettings, TextureRecord
 
 
 CRUNCHED_FORMATS = {28, 29}
@@ -23,6 +25,17 @@ _BC_MODE_RE = re.compile(r"^(?P<mode>[^:]+):p(?P<pipe>\d+):x(?P<xor>\d+)(?::o(?P
 def _sanitize_name(text: str, fallback: str = "texture") -> str:
     t = re.sub(r"[^\w\-.]+", "_", text or "").strip("._")
     return t or fallback
+
+
+def _output_stem(key: TextureKey, name: str, *, legacy: bool = False) -> str:
+    assets_name, path_id = key
+    safe_assets = _sanitize_name(assets_name, fallback="unknown_assets")
+    safe_name = _sanitize_name(name or f"pathid_{path_id}")
+    if legacy:
+        return f"{safe_assets}__pid{path_id:06d}__{safe_name}"
+    # Different serialized names can sanitize to the same Windows filename.
+    digest = hashlib.sha256(assets_name.encode("utf-8")).hexdigest()[:16]
+    return f"{safe_assets[:80]}__af{digest}__pid{path_id:06d}__{safe_name[:80]}"
 
 
 def _texture_category(texture_format: int) -> str:
@@ -214,21 +227,29 @@ class TextureBackend:
         self.bundle_path: Path | None = None
         self.env: Any | None = None
         self.records: list[TextureRecord] = []
-        self._object_map: dict[int, Any] = {}
+        self._object_map: dict[TextureKey, Any] = {}
+        self._record_map: dict[TextureKey, TextureRecord] = {}
+        self._path_id_counts: Counter[int] = Counter()
 
     def load_bundle(self, bundle_path: str | Path) -> list[TextureRecord]:
         path = Path(bundle_path).expanduser().resolve()
         if not path.exists():
             raise FileNotFoundError(path)
-        self.env = UnityPy.load(str(path))
-        self.bundle_path = path
-        self.records = []
-        self._object_map = {}
+        env = UnityPy.load(str(path))
+        records: list[TextureRecord] = []
+        objects: dict[TextureKey, Any] = {}
+        counts: Counter[int] = Counter()
+        seen: set[TextureKey] = set()
 
-        for obj in self.env.objects:
+        for obj in env.objects:
             if obj.type.name != "Texture2D":
                 continue
             tex = obj.parse_as_object()
+            key = (_resolve_assets_name(obj, tex), int(obj.path_id))
+            if key in seen:
+                raise ValueError(f"Duplicate serialized-file texture identity: {key!r}")
+            seen.add(key)
+            counts[key[1]] += 1
             width = int(getattr(tex, "m_Width", 0) or 0)
             height = int(getattr(tex, "m_Height", 0) or 0)
             if width <= 0 or height <= 0:
@@ -253,11 +274,10 @@ class TextureBackend:
             )
             verdict = "swizzled_by_rule" if swz_default else "linear_by_rule"
             source = swz_source
-            assets_name = _resolve_assets_name(obj, tex)
             record = TextureRecord(
                 bundle_path=str(path),
-                assets_name=assets_name,
-                path_id=int(obj.path_id),
+                assets_name=key[0],
+                path_id=key[1],
                 name=str(getattr(tex, "m_Name", "") or ""),
                 width=width,
                 height=height,
@@ -272,17 +292,21 @@ class TextureBackend:
                 auto_swizzle_verdict=verdict,
                 auto_swizzle_source=source,
             )
-            self.records.append(record)
-            self._object_map[record.path_id] = obj
+            records.append(record)
+            objects[record.key] = obj
 
-        self.records.sort(key=lambda r: (r.path_id, r.name.lower()))
-        return list(self.records)
+        records.sort(key=lambda r: (r.path_id, r.assets_name, r.name.lower()))
+        self.env, self.bundle_path = env, path
+        self.records, self._object_map = records, objects
+        self._record_map = {r.key: r for r in records}
+        self._path_id_counts = counts
+        return list(records)
 
-    def get_record(self, path_id: int) -> TextureRecord | None:
-        for r in self.records:
-            if r.path_id == int(path_id):
-                return r
-        return None
+    def get_record(self, key: TextureKey) -> TextureRecord | None:
+        return self._record_map.get(key)
+
+    def is_unique_path_id(self, path_id: int) -> bool:
+        return self._path_id_counts[path_id] == 1
 
     def _build_import_settings(self, record: TextureRecord, settings: TexturePreviewSettings | None) -> TexturePreviewSettings:
         if settings is not None:
@@ -672,12 +696,12 @@ class TextureBackend:
             roughness_guard=True,
         )
 
-    def build_preview(self, path_id: int, settings: TexturePreviewSettings) -> tuple[Image.Image, dict[str, Any]]:
+    def build_preview(self, key: TextureKey, settings: TexturePreviewSettings) -> tuple[Image.Image, dict[str, Any]]:
         if self.env is None or self.bundle_path is None:
             raise RuntimeError("Bundle is not loaded")
-        obj = self._object_map.get(int(path_id))
+        obj = self._object_map.get(key)
         if obj is None:
-            raise KeyError(f"path_id not found: {path_id}")
+            raise KeyError(f"Texture not found: {key!r}")
         tex = obj.parse_as_object()
         width = int(getattr(tex, "m_Width", 0) or 0)
         height = int(getattr(tex, "m_Height", 0) or 0)
@@ -691,8 +715,8 @@ class TextureBackend:
             raise ValueError("Texture has no readable raw payload")
 
         meta: dict[str, Any] = {
-            "path_id": int(path_id),
-            "assets_name": _resolve_assets_name(obj, tex),
+            "path_id": key[1],
+            "assets_name": key[0],
             "name": str(getattr(tex, "m_Name", "") or ""),
             "width": width,
             "height": height,
@@ -882,20 +906,18 @@ class TextureBackend:
 
     def extract_single(
         self,
-        path_id: int,
+        key: TextureKey,
         out_dir: str | Path,
         settings: TexturePreviewSettings,
     ) -> OperationResult:
         try:
-            image, meta = self.build_preview(path_id, settings)
+            image, meta = self.build_preview(key, settings)
         except Exception as exc:
             return OperationResult(False, f"preview failed: {exc}")
 
         out_root = Path(out_dir).expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
-        safe_assets = _sanitize_name(str(meta.get("assets_name") or "unknown_assets"), fallback="unknown_assets")
-        safe_name = _sanitize_name(str(meta.get("name") or f"pathid_{path_id}"))
-        base_name = f"{safe_assets}__pid{int(path_id):06d}__{safe_name}"
+        base_name = _output_stem(key, str(meta.get("name") or ""))
         png_name = f"{base_name}.png"
         png_path = out_root / png_name
         image.save(png_path)
@@ -906,24 +928,25 @@ class TextureBackend:
     def extract_batch(
         self,
         out_dir: str | Path,
-        settings_lookup: dict[int, TexturePreviewSettings] | None = None,
-        only_path_ids: set[int] | None = None,
+        settings_lookup: dict[TextureKey, TexturePreviewSettings] | None = None,
+        only_keys: set[TextureKey] | None = None,
     ) -> tuple[list[OperationResult], Path]:
         out_root = Path(out_dir).expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
         results: list[OperationResult] = []
         manifest: list[dict[str, Any]] = []
         for record in self.records:
-            if only_path_ids and int(record.path_id) not in only_path_ids:
+            if only_keys is not None and record.key not in only_keys:
                 continue
-            st = settings_lookup.get(record.path_id) if settings_lookup else None
+            st = settings_lookup.get(record.key) if settings_lookup else None
             if st is None:
                 st = self.default_settings_for(record)
-            result = self.extract_single(record.path_id, out_root, st)
+            result = self.extract_single(record.key, out_root, st)
             results.append(result)
             manifest.append(
                 {
                     "path_id": record.path_id,
+                    "assets_name": record.assets_name,
                     "name": record.name,
                     "status": "ok" if result.ok else "fail",
                     "message": result.message,
@@ -937,7 +960,7 @@ class TextureBackend:
 
     def import_single(
         self,
-        path_id: int,
+        key: TextureKey,
         image_path: str | Path,
         output_bundle_path: str | Path,
         settings: TexturePreviewSettings | None = None,
@@ -952,14 +975,16 @@ class TextureBackend:
         out_path = Path(output_bundle_path).expanduser().resolve()
         try:
             env = UnityPy.load(str(self.bundle_path))
-            target_obj = None
+            matches = []
             for obj in env.objects:
-                if obj.type.name == "Texture2D" and int(obj.path_id) == int(path_id):
-                    target_obj = obj
-                    break
-            if target_obj is None:
-                return OperationResult(False, f"path_id not found: {path_id}")
-            tex = target_obj.read()
+                if obj.type.name != "Texture2D" or int(obj.path_id) != key[1]:
+                    continue
+                tex = obj.read()
+                if _resolve_assets_name(obj, tex) == key[0]:
+                    matches.append((obj, tex))
+            if len(matches) != 1:
+                return OperationResult(False, f"Texture must match exactly once: {key!r}")
+            target_obj, tex = matches[0]
             target_w = int(getattr(tex, "m_Width", 0) or 0)
             target_h = int(getattr(tex, "m_Height", 0) or 0)
             replacement = Image.open(image_file).convert("RGBA")
@@ -970,14 +995,14 @@ class TextureBackend:
                         f"size mismatch: src={replacement.size}, target={(target_w, target_h)}",
                     )
                 replacement = replacement.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            record = self.get_record(int(path_id))
+            record = self.get_record(key)
             if record is None:
                 texture_format = int(getattr(tex, "m_TextureFormat", -1) or -1)
                 texture_format_name = str(core._texture_format_enum_name(texture_format))
                 record = TextureRecord(
                     bundle_path=str(self.bundle_path),
                     assets_name=_resolve_assets_name(target_obj, tex),
-                    path_id=int(path_id),
+                    path_id=key[1],
                     name=str(getattr(tex, "m_Name", "") or ""),
                     width=target_w,
                     height=target_h,
@@ -999,7 +1024,7 @@ class TextureBackend:
             # keep original bundle bytes as-is (avoid unnecessary re-encode drift).
             if allow_noop:
                 try:
-                    current_preview, _ = self.build_preview(int(path_id), st)
+                    current_preview, _ = self.build_preview(key, st)
                     current_rgba = current_preview.convert("RGBA")
                     incoming_rgba = replacement.convert("RGBA")
                     if current_rgba.size == incoming_rgba.size and current_rgba.tobytes() == incoming_rgba.tobytes():
@@ -1052,7 +1077,7 @@ class TextureBackend:
         self,
         image_dir: str | Path,
         output_bundle_path: str | Path,
-        settings_lookup: dict[int, TexturePreviewSettings] | None = None,
+        settings_lookup: dict[TextureKey, TexturePreviewSettings] | None = None,
         allow_resize: bool = True,
         allow_noop: bool = True,
     ) -> OperationResult:
@@ -1068,39 +1093,45 @@ class TextureBackend:
 
         try:
             env = UnityPy.load(str(self.bundle_path))
-            by_pid: dict[int, Any] = {}
-            by_name: dict[str, Any] = {}
+            by_key: dict[TextureKey, Any] = {}
+            by_pid: dict[int, set[TextureKey]] = defaultdict(set)
+            by_name: dict[str, set[TextureKey]] = defaultdict(set)
+            by_export_name: dict[str, set[TextureKey]] = defaultdict(set)
             for obj in env.objects:
                 if obj.type.name != "Texture2D":
                     continue
-                by_pid[int(obj.path_id)] = obj
-                try:
-                    name = str(obj.read().m_Name or "")
-                except Exception:
-                    name = ""
+                tex = obj.read()
+                key = (_resolve_assets_name(obj, tex), int(obj.path_id))
+                if key in by_key:
+                    return OperationResult(False, f"Duplicate serialized-file texture identity: {key!r}")
+                by_key[key] = obj
+                by_pid[key[1]].add(key)
+                name = str(getattr(tex, "m_Name", "") or "")
                 if name:
-                    by_name[name] = obj
+                    by_name[name].add(key)
+                for legacy in (False, True):
+                    by_export_name[_output_stem(key, name, legacy=legacy).casefold()].add(key)
 
             applied: list[dict[str, Any]] = []
             skipped: list[dict[str, Any]] = []
             warnings: list[dict[str, Any]] = []
-            for file in files:
+            for file in sorted(files):
                 stem = file.stem
-                target_obj = None
-
-                m = re.match(r"^(\d{1,20})_", stem)
-                if m:
-                    try:
-                        pid = int(m.group(1))
-                        target_obj = by_pid.get(pid)
-                    except Exception:
-                        target_obj = None
-                if target_obj is None:
-                    target_obj = by_name.get(stem)
-                if target_obj is None:
-                    skipped.append({"file": str(file), "reason": "no_matching_texture"})
+                matches = by_export_name.get(stem.casefold(), set())
+                if not matches:
+                    pid_match = re.match(r"^(-?\d{1,20})_", stem)
+                    if pid_match:
+                        matches = by_pid.get(int(pid_match.group(1)), set())
+                        # Never use a name to guess a target when this explicit PathID is shared.
+                    else:
+                        matches = by_name.get(stem, set())
+                if len(matches) != 1:
+                    reason = "ambiguous_texture" if matches else "no_matching_texture"
+                    skipped.append({"file": str(file), "reason": reason})
                     continue
 
+                key = next(iter(matches))
+                target_obj = by_key[key]
                 tex = target_obj.read()
                 target_w = int(getattr(tex, "m_Width", 0) or 0)
                 target_h = int(getattr(tex, "m_Height", 0) or 0)
@@ -1111,6 +1142,7 @@ class TextureBackend:
                             {
                                 "file": str(file),
                                 "path_id": int(target_obj.path_id),
+                                "assets_name": key[0],
                                 "name": str(getattr(tex, "m_Name", "") or ""),
                                 "reason": f"size_mismatch:{replacement.size}->{(target_w, target_h)}",
                             }
@@ -1118,7 +1150,7 @@ class TextureBackend:
                         continue
                     replacement = replacement.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 pid = int(target_obj.path_id)
-                record = self.get_record(pid)
+                record = self.get_record(key)
                 if record is None:
                     texture_format = int(getattr(tex, "m_TextureFormat", -1) or -1)
                     texture_format_name = str(core._texture_format_enum_name(texture_format))
@@ -1140,12 +1172,12 @@ class TextureBackend:
                         auto_swizzle_verdict=None,
                         auto_swizzle_source=None,
                     )
-                st = (settings_lookup or {}).get(pid)
+                st = (settings_lookup or {}).get(key)
                 st = self._build_import_settings(record, st)
                 # Batch no-op optimization for unchanged textures.
                 if allow_noop:
                     try:
-                        current_preview, _ = self.build_preview(pid, st)
+                        current_preview, _ = self.build_preview(key, st)
                         current_rgba = current_preview.convert("RGBA")
                         incoming_rgba = replacement.convert("RGBA")
                         if current_rgba.size == incoming_rgba.size and current_rgba.tobytes() == incoming_rgba.tobytes():
@@ -1197,6 +1229,7 @@ class TextureBackend:
                     {
                         "file": str(file),
                         "path_id": int(target_obj.path_id),
+                        "assets_name": key[0],
                         "name": str(getattr(tex, "m_Name", "") or ""),
                     }
                 )

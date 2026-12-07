@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+TextureKey = tuple[str, int]
+
+
 @dataclass(slots=True)
 class TextureRecord:
     bundle_path: str
@@ -21,6 +24,10 @@ class TextureRecord:
     raw_size: int
     auto_swizzle_verdict: str | None
     auto_swizzle_source: str | None
+
+    @property
+    def key(self) -> TextureKey:
+        return self.assets_name, self.path_id
 
 
 @dataclass(slots=True)

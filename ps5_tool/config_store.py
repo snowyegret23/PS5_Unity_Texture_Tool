@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .models import TextureKey
+
 
 def _default_config() -> dict[str, Any]:
     return {
@@ -75,17 +77,25 @@ class ConfigStore:
         self.data["recent_bundle_paths"] = recent[:max_items]
         self.save()
 
-    def get_override(self, bundle_path: str, path_id: int) -> dict[str, Any] | None:
-        key = f"{bundle_path}|{int(path_id)}"
+    @staticmethod
+    def _override_key(bundle_path: str, texture: TextureKey) -> str:
+        return json.dumps([bundle_path, *texture], ensure_ascii=False, separators=(",", ":"))
+
+    def get_override(
+        self, bundle_path: str, texture: TextureKey, *, allow_legacy: bool = False
+    ) -> dict[str, Any] | None:
+        key = self._override_key(bundle_path, texture)
         node = self.data.get("texture_settings_overrides", {})
         if isinstance(node, dict):
             value = node.get(key)
+            if key not in node and allow_legacy:
+                value = node.get(f"{bundle_path}|{texture[1]}")
             if isinstance(value, dict):
                 return value
         return None
 
-    def set_override(self, bundle_path: str, path_id: int, settings: dict[str, Any]) -> None:
-        key = f"{bundle_path}|{int(path_id)}"
+    def set_override(self, bundle_path: str, texture: TextureKey, settings: dict[str, Any]) -> None:
+        key = self._override_key(bundle_path, texture)
         node = self.data.get("texture_settings_overrides", {})
         if not isinstance(node, dict):
             node = {}
@@ -93,13 +103,18 @@ class ConfigStore:
         self.data["texture_settings_overrides"] = node
         self.save()
 
-    def clear_override(self, bundle_path: str, path_id: int) -> None:
-        key = f"{bundle_path}|{int(path_id)}"
+    def clear_override(
+        self, bundle_path: str, texture: TextureKey, *, allow_legacy: bool = False
+    ) -> None:
         node = self.data.get("texture_settings_overrides", {})
-        if isinstance(node, dict) and key in node:
+        if not isinstance(node, dict):
+            return
+        keys = [self._override_key(bundle_path, texture)]
+        if allow_legacy:
+            keys.append(f"{bundle_path}|{texture[1]}")
+        for key in keys:
             node.pop(key, None)
-            self.data["texture_settings_overrides"] = node
-            self.save()
+        self.save()
 
     def append_history(self, action: str, payload: dict[str, Any], max_items: int = 300) -> None:
         history = self.data.get("operation_history", [])

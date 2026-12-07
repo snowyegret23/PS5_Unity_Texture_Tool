@@ -14,7 +14,7 @@ import flet as ft
 from ps5_tool.backend import TextureBackend
 from ps5_tool.config_store import ConfigStore
 from ps5_tool.constants import DEFAULT_BC_SWIZZLE_MODES
-from ps5_tool.models import TexturePreviewSettings, TextureRecord
+from ps5_tool.models import TextureKey, TexturePreviewSettings, TextureRecord
 
 
 def _runtime_root() -> Path:
@@ -79,7 +79,7 @@ def main(page: ft.Page) -> None:
     backend = TextureBackend()
 
     records: list[TextureRecord] = []
-    selected_path_id: int | None = None
+    selected_key: TextureKey | None = None
     suspend_live_preview = False
 
     # --- Controls: paths
@@ -93,7 +93,7 @@ def main(page: ft.Page) -> None:
         dense=True,
         read_only=True,
     )
-    search_tf = ft.TextField(label="Search texture name / path_id", dense=True, expand=True)
+    search_tf = ft.TextField(label="Search texture name / assets file / path_id", dense=True, expand=True)
 
     recent_bundle_dd = ft.Dropdown(
         label="Recent Bundles",
@@ -194,10 +194,10 @@ def main(page: ft.Page) -> None:
                 log(f"Warning: {w}")
 
     def selected_record() -> TextureRecord | None:
-        nonlocal selected_path_id
-        if selected_path_id is None:
+        nonlocal selected_key
+        if selected_key is None:
             return None
-        return backend.get_record(selected_path_id)
+        return backend.get_record(selected_key)
 
     def ensure_output_bundle_path() -> str:
         if backend.bundle_path is not None:
@@ -259,6 +259,12 @@ def main(page: ft.Page) -> None:
             return
         do_preview()
 
+    def get_stored_override(record: TextureRecord) -> dict | None:
+        return config.get_override(
+            record.bundle_path, record.key,
+            allow_legacy=backend.is_unique_path_id(record.path_id),
+        )
+
     def combined_settings_for_record(record: TextureRecord) -> TexturePreviewSettings:
         default_auto = backend.default_settings_for(record)
         global_st = TexturePreviewSettings.from_dict(config.get_global_settings())
@@ -267,7 +273,7 @@ def main(page: ft.Page) -> None:
         base.swizzle_enabled = default_auto.swizzle_enabled
         base.swap_rb = default_auto.swap_rb
         base.flip_tb = default_auto.flip_tb
-        override = config.get_override(record.bundle_path, record.path_id)
+        override = get_stored_override(record)
         if isinstance(override, dict) and bool(override.get("__manual_override", False)):
             merged = base.to_dict()
             merged.update(override)
@@ -281,7 +287,7 @@ def main(page: ft.Page) -> None:
         st = settings_from_controls()
         payload = st.to_dict()
         payload["__manual_override"] = True
-        config.set_override(rec.bundle_path, rec.path_id, payload)
+        config.set_override(rec.bundle_path, rec.key, payload)
         log(f"Saved override for path_id={rec.path_id}")
 
     def save_global_settings() -> None:
@@ -293,7 +299,8 @@ def main(page: ft.Page) -> None:
         rec = selected_record()
         if rec is None:
             return
-        config.clear_override(rec.bundle_path, rec.path_id)
+        config.clear_override(rec.bundle_path, rec.key,
+                              allow_legacy=backend.is_unique_path_id(rec.path_id))
         apply_settings_to_controls(combined_settings_for_record(rec))
         page.update()
         log(f"Cleared override for path_id={rec.path_id}")
@@ -303,7 +310,7 @@ def main(page: ft.Page) -> None:
         texture_list_view.controls.clear()
         for rec in records:
             if query:
-                by_name = query in rec.name.lower()
+                by_name = query in rec.name.lower() or query in rec.assets_name.lower()
                 by_pid = query in str(rec.path_id)
                 if not by_name and not by_pid:
                     continue
@@ -311,18 +318,17 @@ def main(page: ft.Page) -> None:
                 dense=True,
                 title=ft.Text(f"[{rec.path_id}] {rec.name or '(unnamed)'}", size=13),
                 subtitle=ft.Text(
-                    f"{rec.texture_format_name} | {rec.width}x{rec.height} | mip={rec.mip_count} | "
+                    f"{rec.assets_name} | {rec.texture_format_name} | {rec.width}x{rec.height} | mip={rec.mip_count} | "
                     f"cat={rec.category} | swz={rec.auto_swizzle_verdict or 'n/a'}",
                     size=11,
                 ),
-                data=rec.path_id,
             )
 
-            def _make_click(pid: int):
+            def _make_click(key: TextureKey):
                 def _on_click(_e: ft.ControlEvent) -> None:
-                    nonlocal selected_path_id
-                    selected_path_id = int(pid)
-                    rec2 = backend.get_record(selected_path_id)
+                    nonlocal selected_key
+                    selected_key = key
+                    rec2 = backend.get_record(selected_key)
                     if rec2 is not None:
                         st = combined_settings_for_record(rec2)
                         apply_settings_to_controls(st)
@@ -346,24 +352,24 @@ def main(page: ft.Page) -> None:
                             ensure_ascii=False,
                             indent=2,
                         )
-                    log(f"Selected path_id={pid}")
+                    log(f"Selected {key[0]} | path_id={key[1]}")
                     do_preview()
 
                 return _on_click
 
-            tile.on_click = _make_click(rec.path_id)
+            tile.on_click = _make_click(rec.key)
             texture_list_view.controls.append(tile)
         page.update()
 
     def do_load_bundle(bundle_path: str) -> None:
-        nonlocal records, selected_path_id
+        nonlocal records, selected_key
         if not bundle_path:
             log("Bundle path is empty")
             return
         try:
             set_busy(True)
             records = backend.load_bundle(bundle_path)
-            selected_path_id = None
+            selected_key = None
             config.add_recent_bundle(bundle_path)
             recent_bundle_dd.options = [ft.dropdown.Option(x) for x in config.data.get("recent_bundle_paths", [])]
             output_bundle_tf.value = str(_default_output_bundle_path(bundle_path))
@@ -384,7 +390,7 @@ def main(page: ft.Page) -> None:
         st = settings_from_controls()
         try:
             set_busy(True)
-            image, meta = backend.build_preview(rec.path_id, st)
+            image, meta = backend.build_preview(rec.key, st)
             png_buf = io.BytesIO()
             image.save(png_buf, format="PNG")
             preview_image.src = png_buf.getvalue()
@@ -392,7 +398,7 @@ def main(page: ft.Page) -> None:
             preview_meta_tf.value = json.dumps(meta, ensure_ascii=False, indent=2)
             config.append_history(
                 "preview",
-                {"bundle": rec.bundle_path, "path_id": rec.path_id, "name": rec.name, "settings": st.to_dict()},
+                {"bundle": rec.bundle_path, "assets_name": rec.assets_name, "path_id": rec.path_id, "name": rec.name, "settings": st.to_dict()},
             )
             log(f"Preview updated: {rec.path_id} ({rec.name})")
         except Exception as exc:
@@ -411,13 +417,13 @@ def main(page: ft.Page) -> None:
             return
         st = settings_from_controls()
         set_busy(True)
-        result = backend.extract_single(rec.path_id, out_dir, st)
+        result = backend.extract_single(rec.key, out_dir, st)
         set_busy(False)
         if result.ok:
             config.data["last_extract_dir"] = out_dir
             config.append_history(
                 "extract_single",
-                {"bundle": rec.bundle_path, "path_id": rec.path_id, "output_path": result.output_path},
+                {"bundle": rec.bundle_path, "assets_name": rec.assets_name, "path_id": rec.path_id, "output_path": result.output_path},
             )
             config.save()
             log(f"Extracted: {result.output_path}")
@@ -430,10 +436,10 @@ def main(page: ft.Page) -> None:
             log("Extract output folder is empty")
             return
         set_busy(True)
-        settings_lookup: dict[int, TexturePreviewSettings] = {}
+        settings_lookup: dict[TextureKey, TexturePreviewSettings] = {}
         for rec in records:
-            ov = config.get_override(rec.bundle_path, rec.path_id)
-            settings_lookup[rec.path_id] = TexturePreviewSettings.from_dict(ov) if ov else combined_settings_for_record(rec)
+            ov = get_stored_override(rec)
+            settings_lookup[rec.key] = TexturePreviewSettings.from_dict(ov) if ov else combined_settings_for_record(rec)
         results, manifest_path = backend.extract_batch(out_dir, settings_lookup=settings_lookup)
         set_busy(False)
         ok_count = sum(1 for r in results if r.ok)
@@ -459,7 +465,7 @@ def main(page: ft.Page) -> None:
             return
         set_busy(True)
         result = backend.import_single(
-            rec.path_id,
+            rec.key,
             image_path,
             output_bundle,
             settings=st,
@@ -473,6 +479,7 @@ def main(page: ft.Page) -> None:
                 "import_single",
                 {
                     "bundle": rec.bundle_path,
+                    "assets_name": rec.assets_name,
                     "path_id": rec.path_id,
                     "image_path": image_path,
                     "output_bundle_path": result.output_path,
@@ -490,10 +497,10 @@ def main(page: ft.Page) -> None:
         if not import_dir:
             log("Import folder path is empty")
             return
-        settings_lookup: dict[int, TexturePreviewSettings] = {}
+        settings_lookup: dict[TextureKey, TexturePreviewSettings] = {}
         for rec in records:
-            ov = config.get_override(rec.bundle_path, rec.path_id)
-            settings_lookup[rec.path_id] = (
+            ov = get_stored_override(rec)
+            settings_lookup[rec.key] = (
                 TexturePreviewSettings.from_dict(ov) if ov else combined_settings_for_record(rec)
             )
         set_busy(True)
