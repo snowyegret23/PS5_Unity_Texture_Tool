@@ -8,7 +8,7 @@ Python/Flet GUI tool for PS5 Unity textures:
 - Single extract
 - Batch extract (folder)
 - Single import
-- Batch import (folder)
+- Batch import (folder). Extracted filenames identify the serialized file and PathID. Legacy PathID/name matches are used only when unique.
 - `config.json` persistence (recent paths, settings, operation history)
 - Auto-detect swizzle/mip metadata per texture
 - Manual override for swizzle/BC mode/pipe/xor/offset

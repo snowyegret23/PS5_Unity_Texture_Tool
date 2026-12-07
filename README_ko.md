@@ -17,6 +17,7 @@ python app.py
 
 - 자체 모듈(`ps5_tool/ps5_core.py`)을 사용하며 Unity_Font_Replacer를 불러오지 않습니다.
 - Crunch 포맷(`DXT1Crunched`, `DXT5Crunched`)은 UnityPy로 디코딩합니다.
+- 추출 파일명으로 직렬화 파일과 PathID를 구분합니다. 기존 PathID/이름은 대상이 하나일 때만 사용합니다.
 - 가져오기는 지정한 출력 번들 경로에 저장합니다. 원본과 같은 경로를 지정하면 원본을 덮어쓸 수 있습니다.
 - 프로젝트 루트의 `config.json`에 최근 경로, 공통 미리보기 설정, 텍스처별 설정 및 작업 내역이 저장됩니다.
 

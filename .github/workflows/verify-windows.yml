@@ -26,6 +26,8 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller flet-cli==1.1.4 Pillow TypeTreeGeneratorAPI fmod_toolkit archspec
           python -m pip check
+      - name: Run texture identity regression tests
+        run: python -m unittest discover -s tests -v
       - name: Construct the main Flet view
         shell: pwsh
         run: |
